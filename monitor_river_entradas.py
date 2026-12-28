@@ -96,21 +96,17 @@ def _supabase_headers() -> dict:
 
 def load_state() -> dict:
     """Estado compartido en Supabase (tabla automation_state) para que el chequeo
-    local (Task Scheduler) y el de GitHub Actions no dupliquen alarmas."""
-    try:
-        resp = requests.get(
-            f"{SUPABASE_URL}/rest/v1/automation_state",
-            headers=_supabase_headers(),
-            params={"key": f"eq.{STATE_KEY}", "select": "value"},
-            timeout=20,
-        )
-        resp.raise_for_status()
-        rows = resp.json()
-        if rows:
-            return {item["id"]: item for item in rows[0]["value"]}
-    except Exception as e:
-        log(f"ERROR leyendo estado de Supabase (se asume vacio): {e}")
-    return {}
+    local (Task Scheduler) y el de GitHub Actions no dupliquen alarmas. Si falla la
+    lectura levanta la excepcion: asumirlo vacio volveria a cargar todo."""
+    resp = requests.get(
+        f"{SUPABASE_URL}/rest/v1/automation_state",
+        headers=_supabase_headers(),
+        params={"key": f"eq.{STATE_KEY}", "select": "value"},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    rows = resp.json()
+    return {item["id"]: item for item in rows[0]["value"]} if rows else {}
 
 
 def save_state(items: list) -> None:
@@ -186,12 +182,28 @@ def extraer_rival(title: str) -> str:
     return m.group(1).strip() if m else title
 
 
-def insertar_recordatorios(titulo: str, rival: str, venta_dt: datetime) -> None:
+def borrar_recordatorios(ids: list) -> None:
+    """Borrado logico de los recordatorios que todavia no sonaron."""
+    if not ids:
+        return
+    resp = requests.patch(
+        f"{SUPABASE_URL}/rest/v1/recordatorios_app",
+        headers=_supabase_headers(),
+        params={"id": f"in.({','.join(str(i) for i in ids)})", "sonado": "eq.false"},
+        json={"borrado": True},
+        timeout=20,
+    )
+    resp.raise_for_status()
+
+
+def insertar_recordatorios(titulo: str, rival: str, venta_dt: datetime, cambio_fecha: bool = False) -> list:
+    """Carga los recordatorios y devuelve los ids de las filas creadas."""
     ahora = datetime.now(tz=ARG_TZ)
     hora_venta = venta_dt.strftime("%H:%M")
+    encabezado = "Cambió la fecha de venta" if cambio_fecha else "Nueva noticia de entradas"
     filas = [
         {
-            "texto": f"🎟️ Nueva noticia de entradas: {titulo}. Venta para vos "
+            "texto": f"🎟️ {encabezado}: {titulo}. Venta para vos "
                       f"({CATEGORIA_PABLO}): {venta_dt.strftime('%d/%m %H:%M')} hs.",
             "scheduled_at": ahora.isoformat(),
         },
@@ -221,6 +233,9 @@ def insertar_recordatorios(titulo: str, rival: str, venta_dt: datetime) -> None:
             "borrado": False,
             "sonado": False,
         })
+    # si la noticia salio con poca anticipacion, los avisos cuya hora ya paso sonarian
+    # todos juntos con el inmediato: se descartan
+    filas = [filas[0]] + [f for f in filas[1:] if datetime.fromisoformat(f["scheduled_at"]) > ahora]
     resp = requests.post(
         f"{SUPABASE_URL}/rest/v1/recordatorios_app",
         headers={
@@ -234,6 +249,7 @@ def insertar_recordatorios(titulo: str, rival: str, venta_dt: datetime) -> None:
     )
     resp.raise_for_status()
     log(f"Insertadas {len(filas)} filas en recordatorios_app para '{titulo}'.")
+    return [fila["id"] for fila in resp.json()]
 
 
 def notify_app_sync() -> None:
@@ -291,7 +307,17 @@ def main() -> None:
         if any(c.get("slug") == CATEGORY_SLUG for c in it.get("categories", []))
     ]
 
-    estado_anterior = load_state()
+    try:
+        estado_anterior = load_state()
+    except Exception as e:
+        log(f"ERROR leyendo estado de Supabase, se reintenta en la proxima corrida: {e}")
+        return
+    # conserva venta/ids de los recordatorios ya cargados de cada noticia
+    estado_nuevo = {
+        it["id"]: {**estado_anterior.get(it["id"], {}), "id": it["id"], "slug": it["slug"],
+                   "updatedAt": it.get("updatedAt")}
+        for it in entradas
+    }
     nuevos = [
         it for it in entradas
         if it["id"] not in estado_anterior
@@ -300,7 +326,7 @@ def main() -> None:
 
     if not nuevos:
         log(f"Sin novedades ({len(entradas)} noticias de entradas revisadas).")
-        save_state([{"id": it["id"], "slug": it["slug"], "updatedAt": it.get("updatedAt")} for it in entradas])
+        save_state(list(estado_nuevo.values()))
         return
 
     ahora = datetime.now(tz=ARG_TZ)
@@ -337,13 +363,29 @@ def main() -> None:
             log(f"'{titulo}': no se pudo leer fecha de venta y la noticia es vieja (publicada {published_dt_arg:%d/%m/%Y}), se ignora.")
             continue
 
+        # River retoca seguido las noticias (cambia updatedAt): solo se vuelve a avisar
+        # si cambio la fecha de venta
+        previo = estado_anterior.get(it["id"])
+        venta_previa = previo.get("venta") if previo else None
+
+        if venta_dt and venta_previa == venta_dt.isoformat():
+            log(f"'{titulo}': noticia retocada pero la venta es la misma, no se repiten recordatorios.")
+            continue
+
+        if not venta_dt and previo and not venta_previa:
+            log(f"'{titulo}': sigue sin fecha de venta y ya se habia avisado, no se repite el mail.")
+            continue
+
         if venta_dt:
             try:
-                insertar_recordatorios(titulo, rival, venta_dt)
+                ids = insertar_recordatorios(titulo, rival, venta_dt, cambio_fecha=bool(venta_previa))
+                estado_nuevo[it["id"]].update({"venta": venta_dt.isoformat(), "ids": ids})
+                if venta_previa:
+                    borrar_recordatorios(previo.get("ids", []))
                 notify_app_sync()
                 resumen_mail.append(
                     f"- {titulo}\n  Venta para vos ({CATEGORIA_PABLO}): {venta_dt.strftime('%d/%m/%Y %H:%M')} hs.\n"
-                    f"  Se cargaron 4 recordatorios en Fosfovita (inmediato, 1 dia, 1 hora y 5 min antes)."
+                    f"  Se cargaron {len(ids)} recordatorios en Fosfovita (inmediato y los que falten de 1 dia, 1 hora y 5 min antes)."
                 )
             except Exception as e:
                 log(f"ERROR insertando en Supabase para '{titulo}': {e}")
@@ -355,17 +397,21 @@ def main() -> None:
                 f"'{CATEGORIA_PABLO}'. Revisar a mano:\n  https://www.riverplate.com/noticias/entradas/{slug}"
             )
 
-    if resumen_mail:
-        send_email(
-            "🎟️ Nueva noticia de entradas River",
-            "Se detectaron noticias nuevas de categoria Entradas en riverplate.com:\n\n"
-            + "\n\n".join(resumen_mail),
-        )
-        log("Email de aviso enviado.")
-    else:
-        log("Todas las novedades eran ventas ya vencidas; no se manda mail.")
+    # antes del mail: si el mail falla, no hay que volver a cargar los recordatorios
+    save_state(list(estado_nuevo.values()))
 
-    save_state([{"id": it["id"], "slug": it["slug"], "updatedAt": it.get("updatedAt")} for it in entradas])
+    if resumen_mail:
+        try:
+            send_email(
+                "🎟️ Nueva noticia de entradas River",
+                "Se detectaron noticias nuevas de categoria Entradas en riverplate.com:\n\n"
+                + "\n\n".join(resumen_mail),
+            )
+            log("Email de aviso enviado.")
+        except Exception as e:
+            log(f"ERROR mandando mail de aviso: {e}")
+    else:
+        log("Nada nuevo para avisar (ventas vencidas o ya avisadas); no se manda mail.")
 
 
 if __name__ == "__main__":
